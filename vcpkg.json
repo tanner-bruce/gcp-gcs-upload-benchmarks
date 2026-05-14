@@ -1,0 +1,46 @@
+{
+  "name": "gcs-grpc-reproduction",
+  "version-string": "0.1.0",
+  "builtin-baseline": "8defa4b8bc4c35071c678e87a0e140dd433489bb",
+  "dependencies": [
+    {
+      "name": "curl",
+      "features": [
+        "ssl"
+      ]
+    },
+    "grpc",
+    {
+      "name": "grpc",
+      "host": true
+    },
+    {
+      "name": "google-cloud-cpp",
+      "default-features": false,
+      "features": [
+        "oauth2",
+        "storage",
+        "storage-grpc"
+      ]
+    },
+    {
+      "name": "openssl",
+      "platform": "!windows"
+    },
+    "protobuf",
+    {
+      "name": "protobuf",
+      "host": true
+    }
+  ],
+  "overrides": [
+    {
+      "name": "google-cloud-cpp",
+      "version": "2.33.0"
+    },
+    {
+      "name": "opentelemetry-cpp",
+      "version-semver": "1.18.0"
+    }
+  ]
+}

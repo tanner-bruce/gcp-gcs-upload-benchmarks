@@ -1,0 +1,15 @@
+build/
+cmake-build-*/
+vcpkg_installed/
+CMakeUserPresets.json
+compile_commands.json
+*.o
+*.a
+*.so
+*.dylib
+*.dSYM/
+*.jsonl
+results/
+.env
+.DS_Store
+tmp/
