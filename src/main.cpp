@@ -4,6 +4,7 @@
 #include "google/cloud/oauth2/access_token_generator.h"
 #include "google/cloud/options.h"
 #include "google/cloud/storage/client.h"
+#include "google/cloud/storage/download_options.h"
 #include "google/cloud/storage/grpc_plugin.h"
 #include "google/cloud/storage/options.h"
 #include "google/cloud/storage/upload_options.h"
@@ -23,6 +24,7 @@
 #include <future>
 #include <fstream>
 #include <iomanip>
+#include <limits>
 #include <iostream>
 #include <mutex>
 #include <sstream>
@@ -53,6 +55,7 @@ struct Config
     bool cleanup = true;
     bool json = false;
     bool quick_exit = false;
+    bool iteration_suffix = true;
 };
 
 struct RunResult
@@ -104,6 +107,20 @@ std::uint64_t parse_size(std::string value)
     return static_cast<std::uint64_t>(number * static_cast<double>(multiplier));
 }
 
+std::int64_t checked_int64(std::uint64_t value, char const * what)
+{
+    if (value > static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max()))
+        throw std::invalid_argument(std::string(what) + " exceeds int64_t");
+    return static_cast<std::int64_t>(value);
+}
+
+std::uint64_t checked_read_end(std::uint64_t offset, std::uint64_t size)
+{
+    if (size > std::numeric_limits<std::uint64_t>::max() - offset)
+        throw std::invalid_argument("read range overflows uint64_t");
+    return offset + size;
+}
+
 std::string bucket_resource(std::string const & bucket)
 {
     if (bucket.rfind("projects/", 0) == 0)
@@ -140,7 +157,27 @@ std::string method_alias(std::string method)
         return "low-write";
     if (m == "low-bidi" || m == "bidi" || m == "bidi-write")
         return "low-bidi";
+    if (m == "readobject" || m == "read-object" || m == "download" || m == "read")
+        return "read";
+    if (m == "parallel-read" || m == "parallel-download" || m == "range-read")
+        return "parallel-read";
+    if (m == "xml-read" || m == "http-read" || m == "xml-download" || m == "http-download" || m == "get")
+        return "xml-read";
+    if (m == "xml-parallel-read" || m == "parallel-xml-read" || m == "http-parallel-read" || m == "parallel-http-read")
+        return "xml-parallel-read";
+    if (m == "low-read" || m == "grpc-read" || m == "low-grpc-read")
+        return "low-read";
     return m;
+}
+
+bool is_read_method(std::string const & method)
+{
+    return method == "read" || method == "parallel-read" || method == "xml-read" || method == "xml-parallel-read" || method == "low-read";
+}
+
+std::size_t range_part_count(std::uint64_t size, std::uint64_t chunk_size)
+{
+    return static_cast<std::size_t>((size + chunk_size - 1) / chunk_size);
 }
 
 std::string make_pattern(std::uint64_t size, std::uint64_t offset)
@@ -163,22 +200,29 @@ void usage(char const * argv0)
         << "  compose-write      temp WriteObject parts, then ComposeObject\n"
         << "  multipart          GCS XML API multipart upload\n"
         << "  low-write          raw google.storage.v2.Storage.WriteObject gRPC\n"
-        << "  low-bidi           raw google.storage.v2.Storage.BidiWriteObject gRPC\n\n"
+        << "  low-bidi           raw google.storage.v2.Storage.BidiWriteObject gRPC\n"
+        << "  read               high-level Client::ReadObject range\n"
+        << "  parallel-read      concurrent high-level Client::ReadObject ranges\n"
+        << "  xml-read           GCS XML API GET range\n"
+        << "  xml-parallel-read  concurrent GCS XML API GET ranges\n"
+        << "  low-read           raw google.storage.v2.Storage.ReadObject gRPC\n\n"
         << "Options:\n"
         << "  --api grpc|http              high-level transport, default grpc\n"
         << "  --endpoint public|direct|URI default public; XML accepts directpath-pa.googleapis.com:443\n"
-        << "  --object NAME                default gcs-upload-bench/object\n"
-        << "  --size SIZE                  default 64MiB\n"
-        << "  --chunk SIZE                 default 16MiB\n"
+        << "  --object NAME                default gcs-upload-bench/object; read methods use exact name\n"
+        << "  --size SIZE                  upload size or requested read bytes, default 64MiB\n"
+        << "  --chunk SIZE                 upload chunk, read buffer, or parallel read range, default 16MiB\n"
         << "  --low-message-size SIZE      default 2MiB\n"
         << "  --concurrency N             default 4\n"
         << "  --channels N                high-level gRPC channel count, default 1\n"
         << "  --iterations N              default 1\n"
         << "  --overwrite                 omit IfGenerationMatch(0)\n"
+        << "  --no-iteration-suffix       write upload results to --object exactly\n"
         << "  --no-cleanup                keep temporary compose parts\n"
         << "  --json                      emit JSON lines\n"
         << "  --quick-exit                flush output and exit without global destructors\n";
 }
+
 
 Config parse_args(int argc, char ** argv)
 {
@@ -215,6 +259,8 @@ Config parse_args(int argc, char ** argv)
             cfg.iterations = std::stoi(need(a));
         else if (a == "--overwrite")
             cfg.overwrite = true;
+        else if (a == "--no-iteration-suffix")
+            cfg.iteration_suffix = false;
         else if (a == "--no-cleanup")
             cfg.cleanup = false;
         else if (a == "--json")
@@ -238,8 +284,8 @@ Config parse_args(int argc, char ** argv)
         throw std::invalid_argument("--chunk must be positive");
     if (cfg.low_level_message_size == 0)
         throw std::invalid_argument("--low-message-size must be positive");
-    if (cfg.low_level_message_size > static_cast<std::uint64_t>(storage_v2::ServiceConstants::MAX_WRITE_CHUNK_BYTES))
-        throw std::invalid_argument("--low-message-size must be <= 2MiB");
+    if ((cfg.method == "low-write" || cfg.method == "low-bidi") && cfg.low_level_message_size > static_cast<std::uint64_t>(storage_v2::ServiceConstants::MAX_WRITE_CHUNK_BYTES))
+        throw std::invalid_argument("--low-message-size must be <= 2MiB for low-level writes");
     if (cfg.concurrency <= 0)
         throw std::invalid_argument("--concurrency must be positive");
     if (cfg.iterations <= 0)
@@ -364,6 +410,18 @@ std::size_t curl_body_callback(char * ptr, std::size_t size, std::size_t nmemb, 
     auto total = size * nmemb;
     auto * out = static_cast<std::string *>(userdata);
     out->append(ptr, total);
+    return total;
+}
+
+struct CurlDownloadSink
+{
+    std::uint64_t bytes = 0;
+};
+
+std::size_t curl_discard_callback(char *, std::size_t size, std::size_t nmemb, void * userdata)
+{
+    auto total = size * nmemb;
+    static_cast<CurlDownloadSink *>(userdata)->bytes += total;
     return total;
 }
 
@@ -775,6 +833,210 @@ void low_bidi_write_object(storage_v2::Storage::Stub & stub, Config const & cfg,
         throw std::runtime_error("low-level BidiWriteObject did not return finalized resource");
 }
 
+std::uint64_t high_read_range(gcs::Client & client, Config const & cfg, std::string const & object, std::uint64_t offset, std::uint64_t size)
+{
+    if (size == 0)
+        return 0;
+    auto end = checked_read_end(offset, size);
+    auto stream = client.ReadObject(cfg.bucket, object, gcs::ReadRange(checked_int64(offset, "read offset"), checked_int64(end, "read end")));
+    auto buffer_size = std::min<std::uint64_t>(cfg.chunk_size, 64ULL * 1024 * 1024);
+    std::vector<char> buffer(static_cast<std::size_t>(buffer_size));
+    std::uint64_t bytes = 0;
+    while (true)
+    {
+        stream.read(buffer.data(), static_cast<std::streamsize>(buffer.size()));
+        auto n = stream.gcount();
+        if (n > 0)
+            bytes += static_cast<std::uint64_t>(n);
+        if (stream.eof())
+            break;
+        if (!stream.good())
+            break;
+    }
+    auto status = stream.status();
+    if (!status.ok())
+        throw std::runtime_error("ReadObject failed: " + status.message());
+    return bytes;
+}
+
+std::uint64_t high_read_object(gcs::Client & client, Config const & cfg, std::string const & object)
+{
+    return high_read_range(client, cfg, object, 0, cfg.size);
+}
+
+std::pair<std::uint64_t, std::size_t> high_parallel_read_object(gcs::Client & client, Config const & cfg, std::string const & object)
+{
+    auto parts = range_part_count(cfg.size, cfg.chunk_size);
+    std::vector<std::uint64_t> completed(parts);
+    std::atomic<std::size_t> next{0};
+    std::mutex error_mutex;
+    std::exception_ptr error;
+
+    auto worker = [&] {
+        while (true)
+        {
+            auto part = next.fetch_add(1);
+            if (part >= parts)
+                break;
+            try
+            {
+                auto offset = static_cast<std::uint64_t>(part) * cfg.chunk_size;
+                auto n = std::min<std::uint64_t>(cfg.chunk_size, cfg.size - offset);
+                completed[part] = high_read_range(client, cfg, object, offset, n);
+            }
+            catch (...)
+            {
+                std::lock_guard<std::mutex> lock(error_mutex);
+                if (!error)
+                    error = std::current_exception();
+                break;
+            }
+        }
+    };
+
+    std::vector<std::thread> threads;
+    auto thread_count = std::min<std::size_t>(static_cast<std::size_t>(cfg.concurrency), parts);
+    for (std::size_t i = 0; i < thread_count; ++i)
+        threads.emplace_back(worker);
+    for (auto & t : threads)
+        t.join();
+    if (error)
+        std::rethrow_exception(error);
+
+    std::uint64_t bytes = 0;
+    for (auto n : completed)
+        bytes += n;
+    return {bytes, parts};
+}
+
+std::uint64_t xml_read_range(Config const & cfg, std::string const & token, std::string const & object, std::uint64_t offset, std::uint64_t size)
+{
+    if (size == 0)
+        return 0;
+    ensure_curl_global();
+    CurlHandle curl;
+    char error_buffer[CURL_ERROR_SIZE] = {};
+    CurlDownloadSink sink;
+    CurlHeaders headers;
+    CurlHeaders connect_to_list;
+    headers.append("Authorization: Bearer " + token);
+    headers.append("Accept: application/octet-stream");
+    auto connect_to = xml_connect_to(cfg);
+    if (!connect_to.empty())
+    {
+        connect_to_list.append(connect_to);
+        curl_easy_setopt(curl.handle, CURLOPT_CONNECT_TO, connect_to_list.list);
+    }
+
+    auto end = checked_read_end(offset, size);
+    auto range = std::to_string(offset) + "-" + std::to_string(end - 1);
+    auto url = xml_object_url(cfg, object, "");
+    curl_easy_setopt(curl.handle, CURLOPT_URL, url.c_str());
+    curl_easy_setopt(curl.handle, CURLOPT_HTTPHEADER, headers.list);
+    curl_easy_setopt(curl.handle, CURLOPT_RANGE, range.c_str());
+    curl_easy_setopt(curl.handle, CURLOPT_WRITEFUNCTION, curl_discard_callback);
+    curl_easy_setopt(curl.handle, CURLOPT_WRITEDATA, &sink);
+    curl_easy_setopt(curl.handle, CURLOPT_ERRORBUFFER, error_buffer);
+    curl_easy_setopt(curl.handle, CURLOPT_NOSIGNAL, 1L);
+    curl_easy_setopt(curl.handle, CURLOPT_TCP_KEEPALIVE, 1L);
+    curl_easy_setopt(curl.handle, CURLOPT_USERAGENT, "gcs-upload-bench/1.0");
+    if (std::getenv("GCS_UPLOAD_BENCH_CURL_VERBOSE") != nullptr)
+        curl_easy_setopt(curl.handle, CURLOPT_VERBOSE, 1L);
+    auto ca_info = curl_ca_info_path();
+    if (!ca_info.empty())
+        curl_easy_setopt(curl.handle, CURLOPT_CAINFO, ca_info.c_str());
+
+    auto rc = curl_easy_perform(curl.handle);
+    if (rc != CURLE_OK)
+        throw std::runtime_error("curl GET failed: " + std::string(error_buffer[0] == '\0' ? curl_easy_strerror(rc) : error_buffer));
+    long status = 0;
+    curl_easy_getinfo(curl.handle, CURLINFO_RESPONSE_CODE, &status);
+    if (status != 200 && status != 206)
+        throw std::runtime_error("XML API GET failed with HTTP " + std::to_string(status));
+    return sink.bytes;
+}
+
+std::uint64_t xml_read_object(Config const & cfg, std::string const & object)
+{
+    if (lower(cfg.api) != "http")
+        throw std::invalid_argument("XML read requires --api http");
+    auto token = get_access_token();
+    return xml_read_range(cfg, token, object, 0, cfg.size);
+}
+
+std::pair<std::uint64_t, std::size_t> xml_parallel_read_object(Config const & cfg, std::string const & object)
+{
+    if (lower(cfg.api) != "http")
+        throw std::invalid_argument("XML parallel read requires --api http");
+    auto token = get_access_token();
+    auto parts = range_part_count(cfg.size, cfg.chunk_size);
+    std::vector<std::uint64_t> completed(parts);
+    std::atomic<std::size_t> next{0};
+    std::mutex error_mutex;
+    std::exception_ptr error;
+
+    auto worker = [&] {
+        while (true)
+        {
+            auto part = next.fetch_add(1);
+            if (part >= parts)
+                break;
+            try
+            {
+                auto offset = static_cast<std::uint64_t>(part) * cfg.chunk_size;
+                auto n = std::min<std::uint64_t>(cfg.chunk_size, cfg.size - offset);
+                completed[part] = xml_read_range(cfg, token, object, offset, n);
+            }
+            catch (...)
+            {
+                std::lock_guard<std::mutex> lock(error_mutex);
+                if (!error)
+                    error = std::current_exception();
+                break;
+            }
+        }
+    };
+
+    std::vector<std::thread> threads;
+    auto thread_count = std::min<std::size_t>(static_cast<std::size_t>(cfg.concurrency), parts);
+    for (std::size_t i = 0; i < thread_count; ++i)
+        threads.emplace_back(worker);
+    for (auto & t : threads)
+        t.join();
+    if (error)
+        std::rethrow_exception(error);
+
+    std::uint64_t bytes = 0;
+    for (auto n : completed)
+        bytes += n;
+    return {bytes, parts};
+}
+
+std::uint64_t low_read_object(storage_v2::Storage::Stub & stub, Config const & cfg, std::string const & object)
+{
+    grpc::ClientContext context;
+    auto bucket = bucket_resource(cfg.bucket);
+    context.AddMetadata("x-goog-request-params", "bucket=" + bucket);
+
+    storage_v2::ReadObjectRequest request;
+    request.set_bucket(bucket);
+    request.set_object(object);
+    request.set_read_limit(checked_int64(cfg.size, "read limit"));
+
+    auto reader = stub.ReadObject(&context, request);
+    std::uint64_t bytes = 0;
+    storage_v2::ReadObjectResponse response;
+    while (reader->Read(&response))
+    {
+        if (response.has_checksummed_data())
+            bytes += response.checksummed_data().content().size();
+    }
+    auto status = reader->Finish();
+    if (!status.ok())
+        throw std::runtime_error("low-level ReadObject failed: " + status.error_message());
+    return bytes;
+}
+
 std::string temp_name(std::string const & object, int iteration, std::size_t part)
 {
     return object + ".tmp/iter-" + std::to_string(iteration) + "/part-" + std::to_string(part);
@@ -883,10 +1145,42 @@ RunResult run_once(Config const & cfg, int iteration)
     result.bytes = cfg.size;
     result.chunk_size = cfg.chunk_size;
     result.concurrency = cfg.concurrency;
-    result.object = cfg.object + ".iter-" + std::to_string(iteration);
+    result.object = is_read_method(cfg.method) ? cfg.object : (cfg.iteration_suffix ? cfg.object + ".iter-" + std::to_string(iteration) : cfg.object);
 
     auto start = std::chrono::steady_clock::now();
-    if (cfg.method == "low-write" || cfg.method == "low-bidi")
+    if (cfg.method == "low-read")
+    {
+        auto stub = make_low_stub(cfg);
+        result.bytes = low_read_object(*stub, cfg, result.object);
+        result.parts = 1;
+    }
+    else if (cfg.method == "read")
+    {
+        auto client = make_high_client(cfg);
+        result.bytes = high_read_object(client, cfg, result.object);
+        result.parts = 1;
+    }
+    else if (cfg.method == "parallel-read")
+    {
+        auto client = make_high_client(cfg);
+        auto [bytes, parts] = high_parallel_read_object(client, cfg, result.object);
+        result.bytes = bytes;
+        result.parts = parts;
+    }
+    else if (cfg.method == "xml-read")
+    {
+        result.endpoint = xml_result_endpoint(cfg);
+        result.bytes = xml_read_object(cfg, result.object);
+        result.parts = 1;
+    }
+    else if (cfg.method == "xml-parallel-read")
+    {
+        result.endpoint = xml_result_endpoint(cfg);
+        auto [bytes, parts] = xml_parallel_read_object(cfg, result.object);
+        result.bytes = bytes;
+        result.parts = parts;
+    }
+    else if (cfg.method == "low-write" || cfg.method == "low-bidi")
     {
         auto stub = make_low_stub(cfg);
         if (cfg.method == "low-write")
